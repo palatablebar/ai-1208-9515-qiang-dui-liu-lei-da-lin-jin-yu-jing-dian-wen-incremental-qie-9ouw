@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "convective-wire-nlp"
+version = "0.1.0"
+description = "Incremental convective weather radar bulletin parser and geodesic grid restoration service"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+convective-wire-nlp = "convective_wire_nlp.cli:main"

@@ -1,0 +1,62 @@
+{
+  "service": {
+    "host": "0.0.0.0",
+    "port": 8000
+  },
+  "intake": {
+    "max_session_buffer_bytes": 32768,
+    "max_global_buffer_bytes": 262144,
+    "max_sessions": 128
+  },
+  "lexer": {
+    "max_token_chars": 512,
+    "max_nesting_depth": 4
+  },
+  "grid": {
+    "resolution_deg": 0.05,
+    "earth_mean_radius_km": 6371.0088
+  },
+  "quarantine": {
+    "burst_window_size": 16,
+    "burst_alarm_threshold": 5,
+    "max_excerpt_chars": 200
+  },
+  "default_stations": [
+    {
+      "station_code": "Z9371",
+      "calib_version": "CAL-2026.12-R1",
+      "origin_lat": 34.7061,
+      "origin_lon": 113.6972,
+      "az_offset_deg": 0.4,
+      "max_range_km": 230.0,
+      "min_dbz": 15.0,
+      "severe_dbz": 55.0,
+      "severe_vil_kgm2": 42.0,
+      "max_coord_drift_km": 15.0
+    },
+    {
+      "station_code": "Z9200",
+      "calib_version": "CAL-2026.12-R1",
+      "origin_lat": 23.0044,
+      "origin_lon": 113.3550,
+      "az_offset_deg": -0.3,
+      "max_range_km": 230.0,
+      "min_dbz": 15.0,
+      "severe_dbz": 55.0,
+      "severe_vil_kgm2": 45.0,
+      "max_coord_drift_km": 15.0
+    },
+    {
+      "station_code": "Z9512",
+      "calib_version": "CAL-2026.12-R1",
+      "origin_lat": 30.6598,
+      "origin_lon": 104.0633,
+      "az_offset_deg": 0.2,
+      "max_range_km": 200.0,
+      "min_dbz": 15.0,
+      "severe_dbz": 53.0,
+      "severe_vil_kgm2": 40.0,
+      "max_coord_drift_km": 15.0
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Zero third-party dependencies: this project runs exclusively on the Python 3.11 standard library.
+# No external packages need to be installed for runtime execution or unittest verification.
