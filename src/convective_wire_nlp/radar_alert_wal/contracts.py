@@ -32,6 +32,75 @@ class AlertCommitStatus(str, Enum):
     STALE_VERSION_REJECTED = "STALE_VERSION_REJECTED"
 
 
+class AlertChangeKind(str, Enum):
+    """Append-only alert lifecycle change kinds recorded in the ledger journal.
+
+    ``EARLY_EMIT`` is a provisional weak echo sent before the bulletin tail;
+    ``RETRACT`` recalls one or more prior early emissions (upgrade to a severe
+    verdict or frame isolation); ``FINAL_COMMIT`` is the authoritative ledger
+    entry committed to ``dispatched_alerts``.
+    """
+
+    EARLY_EMIT = "EARLY_EMIT"
+    RETRACT = "RETRACT"
+    FINAL_COMMIT = "FINAL_COMMIT"
+
+
+class RetractionReason(str, Enum):
+    """Canonical reasons why a previously early-emitted echo is recalled."""
+
+    UPGRADED_TO_RED = "UPGRADED_TO_RED"
+    UPGRADED_TO_ORANGE = "UPGRADED_TO_ORANGE"
+    SUPERSEDED_BY_FINAL = "SUPERSEDED_BY_FINAL"
+    SUPERSEDED_BY_DUPLICATE = "SUPERSEDED_BY_DUPLICATE"
+    QUARANTINED_INVALID_COORDINATES = "QUARANTINED_INVALID_COORDINATES"
+    QUARANTINED_UNSUBSTANTIATED = "QUARANTINED_UNSUBSTANTIATED"
+    QUARANTINED_FRAME_FAULT = "QUARANTINED_FRAME_FAULT"
+    QUARANTINED_STALE_CALIBRATION = "QUARANTINED_STALE_CALIBRATION"
+
+
+@dataclass(frozen=True)
+class AlertChangeRecord:
+    """One ordered alert ledger change (early emit, retraction, or final commit)."""
+
+    change_id: str
+    session_id: str
+    station_code: str
+    bulletin_id: str
+    change_type: str
+    segment_kind: str = ""
+    severity: str = ""
+    reason_code: str = ""
+    ref_change_id: str = ""
+    calib_version: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    seq: int = 0
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the change record into a JSON-safe dictionary."""
+        return {
+            "change_id": self.change_id,
+            "seq": self.seq,
+            "session_id": self.session_id,
+            "station_code": self.station_code,
+            "bulletin_id": self.bulletin_id,
+            "change_type": self.change_type,
+            "segment_kind": self.segment_kind,
+            "severity": self.severity,
+            "reason_code": self.reason_code,
+            "ref_change_id": self.ref_change_id,
+            "calib_version": self.calib_version,
+            "payload": dict(self.payload),
+            "created_at": self.created_at,
+        }
+
+
+# Convenience aliases for callers that prefer the shorter ledger vocabulary.
+AlertChange = AlertChangeRecord
+RecallReason = RetractionReason
+
+
 @dataclass(frozen=True)
 class CalibrationProfile:
     """Radar site geometric and reflectivity calibration parameters."""

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tracemalloc
+from pathlib import Path
 from typing import Any
 
 from convective_wire_nlp.coordinator import (
@@ -276,8 +277,281 @@ def run_fuzz(seed: int = 42, iterations: int = 40, data_dir: str | None = None) 
     }
 
 
+def build_recall_scenario_stream() -> bytes:
+    """Construct the acceptance corpus for early-emit -> recall/quarantine adjudication."""
+    upgrade_red = (
+        "ZCZC 501\n"
+        'MSG_ID=RECALL-UPGRADE-RED;STATION=Z9371;LEVEL=BLUE;'
+        'TITLE="先发弱回波后尾报升红"\n'
+        'CELL{id=C-WEAK,az=210.0°,rng=30.0km,dbz=34.0,vil=8.0,loc="郑州西南"}\n'
+        'CELL{id=C-STRONG,az=228.5°,rng=41.2km,dbz=66.5,vil=58.0,top=13.4km,'
+        'loc="新密伏羲山",core={dbz=68.5,rot=21.0}}\n'
+        'TRACK{id=T-WEAK,dir=NE,spd=40.0km/h,eta=18min,zone="郑州城区"}\n'
+        "NNNN\n"
+    ).encode("utf-8")
+
+    oob_recall = (
+        "ZCZC 502\n"
+        'MSG_ID=RECALL-OOB;STATION=Z9371;LEVEL=BLUE;TITLE="越界报文回收弱回波"\n'
+        'CELL{id=C-OK,az=100.0°,rng=25.0km,dbz=36.0,vil=10.0,loc="中牟"}\n'
+        'TRACK{id=T-OOB,dir=E,spd=35.0km/h,eta=20min,zone="郑州东"}\n'
+        "CELL{id=C-BAD,az=415.0°,rng=999.0km,dbz=50.0}\n"
+        "NNNN\n"
+    ).encode("utf-8")
+
+    orange_empty = (
+        "ZCZC 503\n"
+        'MSG_ID=RECALL-ORANGE-EMPTY;STATION=Z9371;LEVEL=ORANGE;'
+        'TITLE="无有效单体橙警"\n'
+        "NNNN\n"
+    ).encode("utf-8")
+
+    tornado_empty = (
+        "ZCZC 504\n"
+        'MSG_ID=RECALL-TORNADO-EMPTY;STATION=Z9371;LEVEL=YELLOW;HAZARD=TORNADO;'
+        'TITLE="无有效单体龙卷报"\n'
+        "NNNN\n"
+    ).encode("utf-8")
+
+    # Truncated tail MUST remain last: its frame has no NNNN and ends mid-frame.
+    truncated_recall = (
+        "ZCZC 505\n"
+        'MSG_ID=RECALL-TRUNC;STATION=Z9371;LEVEL=BLUE;TITLE="截断报文回收"\n'
+        'CELL{id=C-TRUNC,az=120.0°,rng=28.0km,dbz=35.0,vil=9.0}\n'
+        'TRACK{id=T-TRUNC,dir=NE,spd=38.0km/h,eta=16min,zone="新郑"}\n'
+    ).encode("utf-8")
+
+    return (
+        b"\xef\xbb\xbf"
+        + upgrade_red
+        + b"\n"
+        + oob_recall
+        + b"\n"
+        + orange_empty
+        + b"\n"
+        + tornado_empty
+        + b"\n"
+        + truncated_recall
+    )
+
+
+def evaluate_recall_invariants(summary: dict[str, Any], ledger: dict[str, Any]) -> dict[str, Any]:
+    """Check the task's recall/quarantine invariants against one whole-packet run."""
+    changes = summary.get("alert_changes", [])
+    by_bulletin: dict[str, list[dict[str, Any]]] = {}
+    for change in changes:
+        by_bulletin.setdefault(change.get("bulletin_id", ""), []).append(change)
+
+    checks: dict[str, bool] = {}
+
+    upgrade_changes = by_bulletin.get("RECALL-UPGRADE-RED", [])
+    upgrade_kinds = [c["change_type"] for c in upgrade_changes]
+    upgrade_retract_reasons = [
+        c.get("reason_code") for c in upgrade_changes if c["change_type"] == "RETRACT"
+    ]
+    checks["upgrade_has_early_emits"] = upgrade_kinds.count("EARLY_EMIT") >= 2
+    checks["upgrade_has_red_retraction"] = (
+        "UPGRADED_TO_RED" in upgrade_retract_reasons
+    )
+    checks["upgrade_final_red_commit"] = any(
+        c["change_type"] == "FINAL_COMMIT" and c.get("severity") == "RED"
+        for c in upgrade_changes
+    )
+
+    oob_changes = by_bulletin.get("RECALL-OOB", [])
+    oob_reasons = [
+        c.get("reason_code") for c in oob_changes if c["change_type"] == "RETRACT"
+    ]
+    checks["oob_retracts_early_echoes"] = (
+        len(oob_changes) > 0
+        and "QUARANTINED_INVALID_COORDINATES" in oob_reasons
+        and any(c["change_type"] == "EARLY_EMIT" for c in oob_changes)
+    )
+
+    trunc_changes = by_bulletin.get("RECALL-TRUNC", [])
+    trunc_reasons = [
+        c.get("reason_code") for c in trunc_changes if c["change_type"] == "RETRACT"
+    ]
+    checks["truncation_retracts_early_echoes"] = (
+        "QUARANTINED_FRAME_FAULT" in trunc_reasons
+        and any(c["change_type"] == "EARLY_EMIT" for c in trunc_changes)
+    )
+
+    orange_decisions = [
+        d for d in summary.get("decisions", [])
+        if d.get("bulletin_id") == "RECALL-ORANGE-EMPTY"
+    ]
+    checks["orange_empty_quarantined"] = any(
+        d.get("action") == "QUARANTINED" for d in orange_decisions
+    )
+    tornado_decisions = [
+        d for d in summary.get("decisions", [])
+        if d.get("bulletin_id") == "RECALL-TORNADO-EMPTY"
+    ]
+    checks["tornado_empty_quarantined"] = any(
+        d.get("action") == "QUARANTINED" for d in tornado_decisions
+    )
+
+    ledger_by_id = {entry["bulletin_id"]: entry for entry in ledger.get("ledger", [])}
+    upgrade_entry = ledger_by_id.get("RECALL-UPGRADE-RED")
+    checks["ledger_upgrade_single_red_authority"] = (
+        upgrade_entry is not None
+        and upgrade_entry.get("status") == "COMMITTED"
+        and upgrade_entry.get("severity") == "RED"
+        and not upgrade_entry.get("active_echoes")
+    )
+    for bulletin_id in ("RECALL-OOB", "RECALL-TRUNC"):
+        entry = ledger_by_id.get(bulletin_id)
+        checks[f"ledger_{bulletin_id.lower()}_no_active_echo"] = (
+            entry is not None and not entry.get("active_echoes")
+        )
+    blocked_ids = {"RECALL-ORANGE-EMPTY", "RECALL-TORNADO-EMPTY", "RECALL-OOB", "RECALL-TRUNC"}
+    committed_ids = {
+        alert.get("bulletin_id")
+        for alert in ledger.get("effective_ledger", [])
+        if alert.get("status") == "COMMITTED"
+        and alert.get("final_alert")
+    }
+    checks["blocked_bulletins_have_no_committed_alert"] = not (blocked_ids & committed_ids)
+
+    return {"ok": all(checks.values()), "checks": checks}
+
+
+def run_replay(
+    data_dir: str | None = None,
+    station: str | None = None,
+    session_id: str | None = None,
+    stream_file: str | None = None,
+    chunk_size: int = 0,
+    compare_splits: bool = False,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Replay the persisted alert ledger, or replay a raw capture file through the intake entry."""
+    if stream_file:
+        raw = Path(stream_file).read_bytes()
+        tmp_ctx = (
+            tempfile.TemporaryDirectory(prefix="convective_wire_replay_")
+            if data_dir is None
+            else None
+        )
+        base_dir = data_dir if data_dir is not None else tmp_ctx.name  # type: ignore[union-attr]
+        pipeline = ConvectiveWirePipeline(data_dir=base_dir)
+        try:
+            chunks = (
+                [raw[i : i + chunk_size] for i in range(0, len(raw), chunk_size)]
+                if chunk_size and chunk_size > 0
+                else [raw]
+            )
+            replay = pipeline.replay_wire_stream(
+                raw,
+                station_code=station or "Z9371",
+                session_id=session_id,
+                chunks=chunks,
+                close_eof=True,
+            )
+            result: dict[str, Any] = {
+                "ok": True,
+                "mode": "stream-file",
+                "stream_file": stream_file,
+                "total_bytes": len(raw),
+                "chunk_size": chunk_size or len(raw),
+                **replay,
+            }
+            if compare_splits:
+                eq = ConvectiveWirePipeline.verify_split_equivalence(
+                    raw, station_code=station or "Z9371", seed=seed
+                )
+                result["split_equivalence"] = {
+                    "equivalent": eq.equivalent,
+                    "alert_changes_equivalent": eq.alert_changes_equivalent,
+                    "seed": eq.seed,
+                    "total_bytes": eq.total_bytes,
+                }
+                result["ok"] = bool(eq.equivalent and eq.alert_changes_equivalent)
+            return result
+        finally:
+            pipeline.close()
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
+
+    base_dir = data_dir or _default_data_dir()
+    pipeline = ConvectiveWirePipeline(data_dir=base_dir)
+    try:
+        report = pipeline.replay_alert_ledger(station_code=station, session_id=session_id)
+        return {"ok": True, "mode": "wal-ledger", "data_dir": base_dir, **report}
+    finally:
+        pipeline.close()
+
+
+def run_fault_replay(seed: int = 42, iterations: int = 40, data_dir: str | None = None) -> dict[str, Any]:
+    """Verify recall/quarantine scenario invariants plus adversarial split equivalence."""
+    corpus = build_recall_scenario_stream()
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="convective_wire_fault_replay_") if data_dir is None else None
+    base_dir = data_dir if data_dir is not None else tmp_ctx.name  # type: ignore[union-attr]
+    pipeline = ConvectiveWirePipeline(data_dir=base_dir)
+    try:
+        summary = pipeline.process_wire_stream(
+            session_id="fault-replay-recall",
+            station_code="Z9371",
+            chunks=[corpus],
+            close_eof=True,
+        )
+        ledger = pipeline.replay_alert_ledger(station_code="Z9371", session_id="fault-replay-recall")
+        invariants = evaluate_recall_invariants(summary, ledger)
+    finally:
+        pipeline.close()
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    eq_report = ConvectiveWirePipeline.verify_split_equivalence(corpus, station_code="Z9371", seed=seed)
+
+    rng = random.Random(seed)
+    eq_passed = 0
+    total_retractions = 0
+    total_quarantined = 0
+    total_released = 0
+    for idx in range(max(1, iterations)):
+        adversarial = _build_adversarial_corpus(rng, idx)
+        report = ConvectiveWirePipeline.verify_split_equivalence(
+            adversarial, station_code="Z9371", seed=seed + idx
+        )
+        if report.equivalent and report.alert_changes_equivalent:
+            eq_passed += 1
+        sig = report.whole_signature
+        total_retractions += sum(
+            1 for c in sig.get("alert_changes", []) if c["change_type"] == "RETRACT"
+        )
+        total_quarantined += len(sig["quarantined"])
+        total_released += sum(
+            1 for d in sig["decisions"] if str(d["action"]).startswith("RELEASED_")
+        )
+
+    ok = (
+        invariants["ok"]
+        and eq_report.equivalent
+        and eq_report.alert_changes_equivalent
+        and eq_passed == max(1, iterations)
+    )
+    return {
+        "ok": ok,
+        "seed": seed,
+        "iterations": iterations,
+        "recall_invariants": invariants,
+        "recall_split_equivalence": {
+            "equivalent": eq_report.equivalent,
+            "alert_changes_equivalent": eq_report.alert_changes_equivalent,
+            "total_bytes": eq_report.total_bytes,
+        },
+        "adversarial_equivalence_passed": eq_passed,
+        "adversarial_total_retractions": total_retractions,
+        "adversarial_total_quarantined": total_quarantined,
+        "adversarial_total_released": total_released,
+        "data_dir_hint": data_dir or _default_data_dir(),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Construct CLI argument parser for demo, bench, fuzz, and serve subcommands."""
+    """Construct CLI argument parser for demo, bench, fuzz, replay, fault-replay, and serve subcommands."""
     parser = argparse.ArgumentParser(
         prog="convective_wire_nlp",
         description="Incremental parser and geodesic grid restorer for convective radar bulletins.",
@@ -296,10 +570,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_fuzz.add_argument("--iterations", type=int, default=40, help="Number of adversarial stream iterations")
     p_fuzz.add_argument("--data-dir", default=None, help="Directory for SQLite WAL files")
 
+    p_replay = sub.add_parser("replay", help="Replay the alert ledger from WAL or a raw wire capture")
+    p_replay.add_argument("--data-dir", default=None, help="Directory for SQLite WAL files")
+    p_replay.add_argument("--station", default=None, help="Optional station code filter")
+    p_replay.add_argument("--session-id", default=None, help="Optional session id filter")
+    p_replay.add_argument("--stream-file", default=None, help="Raw radar capture file to replay through the intake entry")
+    p_replay.add_argument("--chunk-size", type=int, default=0, help="Split capture into fixed-size chunks (0 = whole packet)")
+    p_replay.add_argument("--compare-splits", action="store_true", help="Also verify 1-byte/random split alert-change equivalence")
+    p_replay.add_argument("--seed", type=int, default=42, help="PRNG seed for split equivalence")
+
+    p_fault = sub.add_parser(
+        "fault-replay",
+        help="Replay recall/quarantine scenarios and verify split-invariant alert changes",
+    )
+    p_fault.add_argument("--seed", type=int, default=42, help="PRNG seed for adversarial splits")
+    p_fault.add_argument("--iterations", type=int, default=40, help="Number of adversarial corpus iterations")
+    p_fault.add_argument("--data-dir", default=None, help="Directory for SQLite WAL files")
+
     p_serve = sub.add_parser("serve", help="Run HTTP JSON API server backed by SQLite WAL")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host address")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port")
     p_serve.add_argument("--data-dir", default=None, help="Directory for SQLite WAL files")
+
+    p_run = sub.add_parser("run", help="Alias of serve: run the HTTP JSON API server")
+    p_run.add_argument("--host", default="0.0.0.0", help="Bind host address")
+    p_run.add_argument("--port", type=int, default=8000, help="Bind port")
+    p_run.add_argument("--data-dir", default=None, help="Directory for SQLite WAL files")
     return parser
 
 
@@ -323,7 +619,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
-    if args.command == "serve":
+    if args.command == "replay":
+        res = run_replay(
+            data_dir=args.data_dir,
+            station=args.station,
+            session_id=args.session_id,
+            stream_file=args.stream_file,
+            chunk_size=args.chunk_size,
+            compare_splits=args.compare_splits,
+            seed=args.seed,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "fault-replay":
+        res = run_fault_replay(seed=args.seed, iterations=args.iterations, data_dir=args.data_dir)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.command in {"serve", "run"}:
         data_dir = args.data_dir or _default_data_dir()
         srv = create_http_server(args.host, args.port, data_dir=data_dir)
         try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import weakref
 
 from convective_wire_nlp.grid_coord_guard.contracts import (
     BulletinGridCheckResult,
@@ -134,8 +135,35 @@ class GridCoordGuard:
         if grid_step_deg <= 0.0 or grid_step_deg > 1.0:
             raise ValueError("grid_step_deg must be in (0, 1]")
         self.grid_step_deg = grid_step_deg
+        # The FSM reuses the same RawCellReading instance in the segment event
+        # and in the completed bulletin, so segment-time validation can be
+        # reused by whole-bulletin review instead of re-parsing every field.
+        self._cell_outcome_cache: "weakref.WeakKeyDictionary[RawCellReading, CellValidationOutcome]" = (
+            weakref.WeakKeyDictionary()
+        )
 
     def validate_cell(
+        self,
+        cell: RawCellReading,
+        profile: CalibrationProfile,
+        expected_calib_version: str,
+    ) -> CellValidationOutcome:
+        """Restore coordinates and validate physical & geometric bounds for one storm cell."""
+        cached = self._cell_outcome_cache.get(cell)
+        if (
+            cached is not None
+            and cached.valid
+            and cached.cell is not None
+            and profile.calib_version == expected_calib_version
+            and cached.cell.calib_version == profile.calib_version
+        ):
+            return cached
+        outcome = self._validate_cell_uncached(cell, profile, expected_calib_version)
+        if outcome.valid:
+            self._cell_outcome_cache[cell] = outcome
+        return outcome
+
+    def _validate_cell_uncached(
         self,
         cell: RawCellReading,
         profile: CalibrationProfile,

@@ -269,7 +269,10 @@ class Utf8BulletinStitcher:
 
     def feed(self, chunk: bytes | bytearray | memoryview) -> StitchedSegment:
         """Incrementally decode an arbitrary raw byte chunk without losing split codepoints."""
-        view = memoryview(chunk).cast("B")
+        if isinstance(chunk, (bytes, bytearray)):
+            data: bytes | bytearray | memoryview = chunk
+        else:
+            data = memoryview(chunk).cast("B")
         start_byte = self._bytes_seen
         start_char = self._chars_emitted
         had_bom_before = self._bom_stripped
@@ -277,9 +280,8 @@ class Utf8BulletinStitcher:
         faults: list[DecodeFault] = []
         graphemes = 0
 
-        for idx in range(len(view)):
-            byte_val = int(view[idx])
-            graphemes += self._process_byte(byte_val, self._bytes_seen, out_chars, faults)
+        for byte_val in data:
+            graphemes += self._process_byte(int(byte_val), self._bytes_seen, out_chars, faults)
             self._bytes_seen += 1
 
         return StitchedSegment(

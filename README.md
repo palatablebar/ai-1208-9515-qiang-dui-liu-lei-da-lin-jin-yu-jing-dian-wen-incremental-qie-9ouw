@@ -10,6 +10,7 @@
 - **有界流式缓冲与多雷达站会话隔离**：按站号维护独立字节队列与解码状态，显式执行单会话/全局字节配额背压，避免大流拼接退化。
 - **标定版本传播与陈旧残报隔离**：基于 SQLite WAL 管理各雷达站标定参数版本（经纬度原点、方位角零偏、最大探测半径、强对流反射率/VIL 阈值）与乐观锁修订号；站网标定切换或回滚后立即隔离旧版未完结残报，防止脏提交。
 - **早吐追踪 vs 整报复核分级裁决**：一般回波追踪（`TRACK` 与低强度 `CELL`）在块闭合时即时增量早吐；涉及冰雹/龙卷或反射率/VIL 越过强对流阈值的报文一律整报缓冲复核并校验全部单体格点后再原子落盘。
+- **告警变更台账与先发/收回裁定**：每条早吐、收回与终稿提交都写入 SQLite 追加式 `alert_change_log`；同报报尾升红/升橙时逐条 `RETRACT` 先发弱回波（`UPGRADED_TO_RED` 等原因码），越界/截断/无有效单体橙警或龙卷报被隔离时同步回收全部早吐，折叠后台账不留有效回波。值班员可用 `replay` 子命令或 `GET /api/v1/ledger/replay` 回放台账；任意切分与整包回放的 `alert_changes` 语义序列严格一致。
 - **乱码隔离与 `ZCZC` 重同步**：对坏 UTF-8 字节、超深嵌套块、截断尾包、越界方位/距离及极坐标-经纬漂移超限报文独立隔离至 WAL，自动重寻下一条合法 `ZCZC` 同步头。
 
 ## 快速开始
@@ -28,6 +29,15 @@ PYTHONPATH=src python3 -m convective_wire_nlp.cli bench --items 600
 
 # 随机切分与对抗噪点 Fuzz 校验
 PYTHONPATH=src python3 -m convective_wire_nlp.cli fuzz --seed 42 --iterations 40
+
+# 回放 WAL 告警台账（折叠 EARLY_EMIT/RETRACT/FINAL_COMMIT 变更）
+PYTHONPATH=src python3 -m convective_wire_nlp.cli replay --data-dir ./data
+
+# 整包回放一份原始报文捕获，并校验任意切分的告警变更一致
+PYTHONPATH=src python3 -m convective_wire_nlp.cli replay --stream-file capture.bin --compare-splits
+
+# 升红收回/越界/截断/空橙警/空龙卷报对抗回放与不变量校验
+PYTHONPATH=src python3 -m convective_wire_nlp.cli fault-replay --seed 42 --iterations 40
 
 # 启动 HTTP JSON API 服务（默认 0.0.0.0:8000）
 PYTHONPATH=src python3 -m convective_wire_nlp.cli serve --host 0.0.0.0 --port 8000

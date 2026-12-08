@@ -22,6 +22,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "List available convective radar wire HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/wire/ingest", "summary": "Ingest radar bulletin stream chunk(s) into a station session"},
     {"method": "GET", "path": "/api/v1/alerts", "summary": "Query committed weather alerts from WAL"},
+    {"method": "GET", "path": "/api/v1/ledger/replay", "summary": "Replay the alert change journal into the current alert ledger"},
     {"method": "GET", "path": "/api/v1/quarantine", "summary": "Query quarantined malformed or stale wire frames"},
     {"method": "GET", "path": "/api/v1/calibrations", "summary": "List radar station calibration profiles and versions"},
     {"method": "POST", "path": "/api/v1/calibrations/version", "summary": "Publish or rollback a radar calibration version with optimistic lock"},
@@ -108,6 +109,13 @@ class _ConvectiveWireHandler(BaseHTTPRequestHandler):
             limit = int(qs.get("limit", ["100"])[0])
             alerts = [a.to_dict() for a in pipe.wal.list_alerts(station, severity, limit)]
             self._send_json(HTTPStatus.OK, {"ok": True, "count": len(alerts), "alerts": alerts})
+            return
+
+        if path == "/api/v1/ledger/replay":
+            station = qs.get("station", [None])[0]
+            session_id = qs.get("session_id", [None])[0]
+            report = pipe.replay_alert_ledger(station_code=station, session_id=session_id)
+            self._send_json(HTTPStatus.OK, report)
             return
 
         if path == "/api/v1/quarantine":

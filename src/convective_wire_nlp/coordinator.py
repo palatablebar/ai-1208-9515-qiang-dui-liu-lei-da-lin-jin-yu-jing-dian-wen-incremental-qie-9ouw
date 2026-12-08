@@ -6,10 +6,12 @@ import json
 import random
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from convective_wire_nlp.alert_ledger_replay import AlertLedgerReplayer
 from convective_wire_nlp.alert_release_policy import (
     AlertReleasePolicy,
     EarlyEmissionEvent,
@@ -24,6 +26,8 @@ from convective_wire_nlp.noisy_wire_quarantine import (
     QuarantineReason,
 )
 from convective_wire_nlp.radar_alert_wal import (
+    AlertChangeKind,
+    AlertChangeRecord,
     CalibrationProfile,
     QuarantineRecord,
     RadarAlertWalStore,
@@ -54,6 +58,7 @@ class ChunkProcessReport:
     early_emissions: tuple[EarlyEmissionEvent, ...] = field(default_factory=tuple)
     decisions: tuple[ReleaseDecision, ...] = field(default_factory=tuple)
     quarantined: tuple[QuarantineRecord, ...] = field(default_factory=tuple)
+    alert_changes: tuple[AlertChangeRecord, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize chunk processing result."""
@@ -68,6 +73,7 @@ class ChunkProcessReport:
             "early_emissions": [e.to_dict() for e in self.early_emissions],
             "decisions": [d.to_dict() for d in self.decisions],
             "quarantined": [q.to_dict() for q in self.quarantined],
+            "alert_changes": [c.to_dict() for c in self.alert_changes],
         }
 
 
@@ -81,6 +87,8 @@ class SplitEquivalenceReport:
     whole_signature: dict[str, Any]
     single_byte_signature: dict[str, Any]
     random_chunk_signature: dict[str, Any]
+    alert_changes_equivalent: bool = True
+    change_signatures: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize split-equivalence verification report."""
@@ -91,6 +99,8 @@ class SplitEquivalenceReport:
             "whole_signature": self.whole_signature,
             "single_byte_signature": self.single_byte_signature,
             "random_chunk_signature": self.random_chunk_signature,
+            "alert_changes_equivalent": self.alert_changes_equivalent,
+            "change_signatures": self.change_signatures,
         }
 
 
@@ -119,6 +129,7 @@ class ConvectiveWirePipeline:
         self.coord_guard = GridCoordGuard()
         self.quarantine = NoisyWireQuarantine(self.wal, config=quarantine_config or QuarantineConfig())
         self.policy = AlertReleasePolicy(self.wal, self.coord_guard, self.quarantine)
+        self.ledger_replayer = AlertLedgerReplayer(self.wal)
         self._lexer_config = lexer_config or LexerConfig()
         self._lock = threading.RLock()
         self._pipelines: dict[str, _SessionPipelineState] = {}
@@ -156,6 +167,38 @@ class ConvectiveWirePipeline:
                 pipe.stale_isolated = False
             return snap
 
+    @staticmethod
+    def _retract_verdict(decision: ReleaseDecision) -> ReleaseDecision | None:
+        """Build the explicit RETTRACT verdict carried alongside a tail decision."""
+        retract_records = tuple(
+            change
+            for change in decision.changes
+            if change.change_type == AlertChangeKind.RETRACT.value
+        )
+        if not retract_records:
+            return None
+        return ReleaseDecision(
+            action=ReleaseAction.RETRACT_EARLY_EMISSION,
+            bulletin_id=decision.bulletin_id,
+            station_code=decision.station_code,
+            calib_version=decision.calib_version,
+            effective_severity=retract_records[-1].severity,
+            detail=(
+                f"Recalled {len(retract_records)} early emission(s) "
+                "invalidated by the tail verdict"
+            ),
+            changes=retract_records,
+        )
+
+    def _persist_alert_changes(
+        self,
+        changes: list[AlertChangeRecord] | tuple[AlertChangeRecord, ...],
+    ) -> tuple[AlertChangeRecord, ...]:
+        """Persist one report's ordered alert changes in a single WAL transaction."""
+        if not changes:
+            return ()
+        return self.wal.append_alert_changes(changes)
+
     def process_chunk(
         self,
         session_id: str,
@@ -175,6 +218,7 @@ class ConvectiveWirePipeline:
             early_events: list[EarlyEmissionEvent] = []
             decisions: list[ReleaseDecision] = []
             quarantined: list[QuarantineRecord] = []
+            change_records: list[AlertChangeRecord] = []
 
             if drain.version_invalidated:
                 fsm_snap = pipe.fsm.snapshot()
@@ -197,6 +241,15 @@ class ConvectiveWirePipeline:
                 pipe.stale_isolated = True
                 pipe.lexer.reset(preserve_offset=True)
                 pipe.fsm.reset()
+                isolation_decisions = self.policy.build_session_isolation_retractions(
+                    session_id=session_id,
+                    station_code=drain.station_code,
+                    calib_version=drain.bound_calib_version,
+                )
+                decisions.extend(isolation_decisions)
+                for isolation_decision in isolation_decisions:
+                    change_records.extend(isolation_decision.changes)
+                persisted_changes = self._persist_alert_changes(change_records)
                 return ChunkProcessReport(
                     session_id=session_id,
                     station_code=drain.station_code,
@@ -205,7 +258,9 @@ class ConvectiveWirePipeline:
                     bom_stripped=False,
                     version_invalidated=True,
                     decode_fault_count=0,
+                    decisions=tuple(decisions),
                     quarantined=tuple(quarantined),
+                    alert_changes=tuple(persisted_changes),
                 )
 
             tokens = pipe.lexer.feed(drain.text) if drain.text else []
@@ -225,6 +280,7 @@ class ConvectiveWirePipeline:
                         event=ev,
                     )
                     decisions.append(dec)
+                    change_records.extend(dec.changes)
                     if dec.action == ReleaseAction.EARLY_EMIT_TRACKING and dec.early_event is not None:
                         early_events.append(dec.early_event)
                 elif ev.kind == FsmEventKind.BULLETIN_COMPLETE and ev.bulletin is not None:
@@ -236,6 +292,10 @@ class ConvectiveWirePipeline:
                         byte_offset=drain.end_byte_offset,
                     )
                     decisions.append(dec)
+                    change_records.extend(dec.changes)
+                    retract_verdict = self._retract_verdict(dec)
+                    if retract_verdict is not None:
+                        decisions.append(retract_verdict)
                     if dec.action == ReleaseAction.QUARANTINED and dec.quarantine_id:
                         rows = self.wal.list_quarantined(station_code=drain.station_code, limit=5)
                         for row in rows:
@@ -251,7 +311,17 @@ class ConvectiveWirePipeline:
                         byte_offset=drain.end_byte_offset,
                     )
                     quarantined.append(qrec)
+                    retract_decision = self.policy.build_frame_fault_retraction(
+                        session_id=session_id,
+                        station_code=drain.station_code,
+                        calib_version=drain.bound_calib_version,
+                        event=ev,
+                    )
+                    if retract_decision is not None:
+                        decisions.append(retract_decision)
+                        change_records.extend(retract_decision.changes)
 
+            persisted_changes = self._persist_alert_changes(change_records)
             return ChunkProcessReport(
                 session_id=session_id,
                 station_code=drain.station_code,
@@ -263,6 +333,7 @@ class ConvectiveWirePipeline:
                 early_emissions=tuple(early_events),
                 decisions=tuple(decisions),
                 quarantined=tuple(quarantined),
+                alert_changes=tuple(persisted_changes),
             )
 
     def process_wire_stream(
@@ -277,6 +348,7 @@ class ConvectiveWirePipeline:
         early_list: list[dict[str, Any]] = []
         decisions_list: list[dict[str, Any]] = []
         quarantined_list: list[dict[str, Any]] = []
+        changes_list: list[dict[str, Any]] = []
         total_bytes = 0
         total_decode_faults = 0
         bom_stripped = False
@@ -291,6 +363,7 @@ class ConvectiveWirePipeline:
             early_list.extend(e.to_dict() for e in rep.early_emissions)
             decisions_list.extend(d.to_dict() for d in rep.decisions)
             quarantined_list.extend(q.to_dict() for q in rep.quarantined)
+            changes_list.extend(c.to_dict() for c in rep.alert_changes)
 
         if close_eof:
             eof_rep = self.process_chunk(session_id, b"", eof=True)
@@ -299,7 +372,12 @@ class ConvectiveWirePipeline:
             early_list.extend(e.to_dict() for e in eof_rep.early_emissions)
             decisions_list.extend(d.to_dict() for d in eof_rep.decisions)
             quarantined_list.extend(q.to_dict() for q in eof_rep.quarantined)
+            changes_list.extend(c.to_dict() for c in eof_rep.alert_changes)
 
+        retractions_list = [
+            change for change in changes_list
+            if change.get("change_type") == AlertChangeKind.RETRACT.value
+        ]
         return {
             "session_id": session_id,
             "station_code": station_code,
@@ -310,7 +388,65 @@ class ConvectiveWirePipeline:
             "early_emissions": early_list,
             "decisions": decisions_list,
             "quarantined": quarantined_list,
+            "alert_changes": changes_list,
+            "retractions": retractions_list,
+            "alert_change_count": len(changes_list),
+            "retraction_count": len(retractions_list),
         }
+
+    def replay_alert_ledger(
+        self,
+        station_code: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Replay the persisted alert change journal into the current duty-officer ledger."""
+        return self.ledger_replayer.replay_dict(
+            station_code=station_code, session_id=session_id
+        )
+
+    #: Concise alias for ledger replay.
+    replay_ledger = replay_alert_ledger
+
+    def replay_wire_stream(
+        self,
+        raw_stream: bytes,
+        station_code: str = "Z9371",
+        session_id: str | None = None,
+        chunks: Iterable[bytes] | None = None,
+        close_eof: bool = True,
+    ) -> dict[str, Any]:
+        """Replay a whole captured packet through the original intake entry and fold its changes.
+
+        ``chunks`` defaults to the whole packet (整包回放); pass an iterable of
+        slices to replay an arbitrary split through the identical entry path.
+        """
+        sid = session_id or f"ledger-replay-{uuid.uuid4().hex[:12]}"
+        if chunks is None:
+            chunks = [raw_stream]
+        summary = self.process_wire_stream(
+            session_id=sid,
+            station_code=station_code,
+            chunks=chunks,
+            close_eof=close_eof,
+        )
+        ledger = self.replay_alert_ledger(station_code=station_code, session_id=sid)
+        return {
+            "ok": True,
+            "session_id": sid,
+            "station_code": station_code,
+            "total_bytes": summary["total_bytes"],
+            "alert_changes": summary["alert_changes"],
+            "retractions": summary["retractions"],
+            "retraction_count": summary["retraction_count"],
+            "alert_change_count": summary["alert_change_count"],
+            "decisions": summary["decisions"],
+            "quarantined": summary["quarantined"],
+            "ledger": ledger["ledger"],
+            "effective_ledger": ledger["effective_ledger"],
+        }
+
+    #: Alias matching the natural "replay a wire capture" wording.
+    replay_wire = replay_wire_stream
 
     def switch_station_calibration(
         self,
@@ -360,10 +496,22 @@ class ConvectiveWirePipeline:
             }
             for e in summary["early_emissions"]
         ]
+        changes_sig = [
+            {
+                "change_type": c["change_type"],
+                "bulletin_id": c["bulletin_id"],
+                "segment_kind": c.get("segment_kind", ""),
+                "severity": c.get("severity", ""),
+                "reason_code": c.get("reason_code", ""),
+                "payload": c.get("payload", {}),
+            }
+            for c in summary.get("alert_changes", [])
+        ]
         return {
             "bom_stripped": summary["bom_stripped"],
             "decode_fault_count": summary["decode_fault_count"],
             "early_emissions": early_sig,
+            "alert_changes": changes_sig,
             "decisions": decisions_sig,
             "quarantined": quarantined_sig,
         }
@@ -407,6 +555,22 @@ class ConvectiveWirePipeline:
         whole_json = json.dumps(signatures["whole"], sort_keys=True, ensure_ascii=False)
         byte_json = json.dumps(signatures["single_byte"], sort_keys=True, ensure_ascii=False)
         rand_json = json.dumps(signatures["random_chunk"], sort_keys=True, ensure_ascii=False)
+
+        change_signatures = {
+            mode: sig["alert_changes"] for mode, sig in signatures.items()
+        }
+        change_whole_json = json.dumps(
+            change_signatures["whole"], sort_keys=True, ensure_ascii=False
+        )
+        change_byte_json = json.dumps(
+            change_signatures["single_byte"], sort_keys=True, ensure_ascii=False
+        )
+        change_rand_json = json.dumps(
+            change_signatures["random_chunk"], sort_keys=True, ensure_ascii=False
+        )
+        alert_changes_equivalent = (
+            change_whole_json == change_byte_json == change_rand_json
+        )
         return SplitEquivalenceReport(
             equivalent=(whole_json == byte_json == rand_json),
             seed=seed,
@@ -414,6 +578,8 @@ class ConvectiveWirePipeline:
             whole_signature=signatures["whole"],
             single_byte_signature=signatures["single_byte"],
             random_chunk_signature=signatures["random_chunk"],
+            alert_changes_equivalent=alert_changes_equivalent,
+            change_signatures=change_signatures,
         )
 
 

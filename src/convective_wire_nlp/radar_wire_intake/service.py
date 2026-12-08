@@ -33,6 +33,14 @@ class _StationSessionState:
     decode_faults: int = 0
     invalidated_reason: str = ""
     stitcher: Utf8BulletinStitcher = field(default_factory=Utf8BulletinStitcher)
+    # Last byte/char watermark already persisted in the session checkpoint row.
+    checkpoint_bytes: int = 0
+    checkpoint_chars: int = 0
+
+
+# Persist a streaming checkpoint at least once per this many consumed bytes;
+# lifecycle transitions and EOF always force an immediate write.
+CHECKPOINT_FLUSH_INTERVAL_BYTES = 4096
 
 
 class RadarWireIntake:
@@ -117,6 +125,20 @@ class RadarWireIntake:
                 invalidated_reason=state.invalidated_reason,
             )
         )
+        state.checkpoint_bytes = state.consumed_bytes
+        state.checkpoint_chars = state.consumed_chars
+
+    def _maybe_persist_checkpoint_locked(
+        self,
+        state: _StationSessionState,
+        force: bool = False,
+    ) -> None:
+        """Persist a checkpoint on lifecycle change, EOF, or every bounded watermark step."""
+        if force or state.lifecycle != SessionLifecycle.ACTIVE:
+            self._persist_checkpoint_locked(state)
+            return
+        if state.consumed_bytes - state.checkpoint_bytes >= CHECKPOINT_FLUSH_INTERVAL_BYTES:
+            self._persist_checkpoint_locked(state)
 
     def _snapshot_locked(self, state: _StationSessionState) -> SessionStatusSnapshot:
         return SessionStatusSnapshot(
@@ -255,9 +277,15 @@ class RadarWireIntake:
             state.consumed_bytes = metrics.total_bytes_consumed
             state.consumed_chars = metrics.total_chars_emitted
             state.decode_faults = metrics.fault_count
+            was_backpressured = state.lifecycle == SessionLifecycle.BACKPRESSURED
+            relieved_backpressure = False
             if state.lifecycle == SessionLifecycle.BACKPRESSURED and state.queued_bytes < self.config.max_session_buffer_bytes:
                 state.lifecycle = SessionLifecycle.ACTIVE
-            self._persist_checkpoint_locked(state)
+                relieved_backpressure = True
+            self._maybe_persist_checkpoint_locked(
+                state,
+                force=eof or was_backpressured or relieved_backpressure,
+            )
 
             return IntakeDrainResult(
                 session_id=state.session_id,

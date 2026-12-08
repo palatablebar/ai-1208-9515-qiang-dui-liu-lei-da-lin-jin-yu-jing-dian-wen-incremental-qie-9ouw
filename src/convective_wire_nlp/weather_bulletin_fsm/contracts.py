@@ -139,6 +139,7 @@ class FsmEvent:
     fault_code: str = ""
     detail: str = ""
     raw_excerpt: str = ""
+    bulletin_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize FSM event."""
@@ -159,6 +160,8 @@ class FsmEvent:
             payload["fault_code"] = self.fault_code
             payload["detail"] = self.detail
             payload["raw_excerpt"] = self.raw_excerpt
+        if self.bulletin_id:
+            payload["bulletin_id"] = self.bulletin_id
         return payload
 
 

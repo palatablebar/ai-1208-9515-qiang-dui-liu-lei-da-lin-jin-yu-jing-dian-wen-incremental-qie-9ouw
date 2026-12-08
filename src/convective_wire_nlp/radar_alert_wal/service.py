@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 from convective_wire_nlp.radar_alert_wal.contracts import (
+    AlertChangeRecord,
     AlertCommitOutcome,
     AlertCommitStatus,
     AlertRecord,
@@ -83,6 +84,7 @@ class RadarAlertWalStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
+        self._active_calib_cache: dict[str, CalibrationProfile] = {}
         self._configure_pragmas()
         self._init_schema()
         if seed_defaults:
@@ -164,10 +166,30 @@ class RadarAlertWalStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS alert_change_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    change_id TEXT NOT NULL UNIQUE,
+                    session_id TEXT NOT NULL,
+                    station_code TEXT NOT NULL,
+                    bulletin_id TEXT NOT NULL,
+                    change_type TEXT NOT NULL,
+                    segment_kind TEXT NOT NULL DEFAULT '',
+                    severity TEXT NOT NULL DEFAULT '',
+                    reason_code TEXT NOT NULL DEFAULT '',
+                    ref_change_id TEXT NOT NULL DEFAULT '',
+                    calib_version TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_alerts_station_time
                     ON dispatched_alerts (station_code, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_quarantine_station_time
                     ON quarantined_frames (station_code, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_alert_changes_bulletin_seq
+                    ON alert_change_log (station_code, bulletin_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_alert_changes_station_seq
+                    ON alert_change_log (station_code, seq);
                 """
             )
 
@@ -234,6 +256,7 @@ class RadarAlertWalStore:
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+        self._active_calib_cache.clear()
         return inserted
 
     def _row_to_profile(self, row: sqlite3.Row) -> CalibrationProfile:
@@ -253,9 +276,25 @@ class RadarAlertWalStore:
             updated_at=str(row["updated_at"]),
         )
 
-    def get_active_calibration(self, station_code: str) -> CalibrationProfile | None:
-        """Fetch the currently active calibration profile for a radar station."""
+    def invalidate_active_calibration_cache(self, station_code: str | None = None) -> None:
+        """Drop cached active calibration profiles after an out-of-band schema/write change."""
         with self._lock:
+            if station_code is None:
+                self._active_calib_cache.clear()
+            else:
+                self._active_calib_cache.pop(station_code, None)
+
+    def get_active_calibration(self, station_code: str) -> CalibrationProfile | None:
+        """Fetch the currently active calibration profile for a radar station.
+
+        The active profile is immutable and only changes through this store's
+        optimistic publish/rollback paths, so a per-station cache avoids
+        repeated JOIN queries on the hot ingest/arbitration path.
+        """
+        with self._lock:
+            cached = self._active_calib_cache.get(station_code)
+            if cached is not None:
+                return cached
             row = self._conn.execute(
                 """
                 SELECT c.*
@@ -267,7 +306,10 @@ class RadarAlertWalStore:
                 """,
                 (station_code,),
             ).fetchone()
-            return self._row_to_profile(row) if row is not None else None
+            profile = self._row_to_profile(row) if row is not None else None
+            if profile is not None:
+                self._active_calib_cache[station_code] = profile
+            return profile
 
     def get_calibration_version(self, station_code: str, calib_version: str) -> CalibrationProfile | None:
         """Fetch a specific historical or active calibration version."""
@@ -384,6 +426,9 @@ class RadarAlertWalStore:
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+        # The head revision changed; drop the cached active profile so the next
+        # read observes the new version (the re-query below repopulates it).
+        self._active_calib_cache.pop(profile.station_code, None)
         updated = self.get_active_calibration(profile.station_code)
         assert updated is not None
         return updated
@@ -603,6 +648,104 @@ class RadarAlertWalStore:
                 for r in rows
             ]
 
+    def append_alert_change(self, change: AlertChangeRecord) -> AlertChangeRecord:
+        """Append a single alert lifecycle change to the ordered ledger journal."""
+        self.append_alert_changes((change,))
+        return change
+
+    def append_alert_changes(
+        self,
+        changes: Iterable[AlertChangeRecord],
+    ) -> tuple[AlertChangeRecord, ...]:
+        """Atomically append a batch of alert changes in processing order.
+
+        A single transaction per chunk/report keeps the hot path fast while
+        preserving ``seq`` ordering for deterministic ledger replay.
+        """
+        batch = tuple(changes)
+        if not batch:
+            return ()
+        now = _utc_now_iso()
+        insert_sql = """
+            INSERT INTO alert_change_log (
+                change_id, session_id, station_code, bulletin_id,
+                change_type, segment_kind, severity, reason_code,
+                ref_change_id, calib_version, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        rows = [
+            (
+                change.change_id,
+                change.session_id,
+                change.station_code,
+                change.bulletin_id,
+                change.change_type,
+                change.segment_kind,
+                change.severity,
+                change.reason_code,
+                change.ref_change_id,
+                change.calib_version,
+                json.dumps(change.payload, ensure_ascii=False, separators=(",", ":")),
+                change.created_at or now,
+            )
+            for change in batch
+        ]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.executemany(insert_sql, rows)
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+        return batch
+
+    def list_alert_changes(
+        self,
+        station_code: str | None = None,
+        bulletin_id: str | None = None,
+        session_id: str | None = None,
+        limit: int = 100000,
+    ) -> list[AlertChangeRecord]:
+        """Read ordered alert change journal rows for ledger replay."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if station_code:
+            clauses.append("station_code = ?")
+            params.append(station_code)
+        if bulletin_id:
+            clauses.append("bulletin_id = ?")
+            params.append(bulletin_id)
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 1_000_000)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM alert_change_log {where_sql} ORDER BY seq ASC LIMIT ?;",
+                params,
+            ).fetchall()
+            return [self._row_to_alert_change(r) for r in rows]
+
+    @staticmethod
+    def _row_to_alert_change(row: sqlite3.Row) -> AlertChangeRecord:
+        return AlertChangeRecord(
+            change_id=str(row["change_id"]),
+            seq=int(row["seq"]),
+            session_id=str(row["session_id"]),
+            station_code=str(row["station_code"]),
+            bulletin_id=str(row["bulletin_id"]),
+            change_type=str(row["change_type"]),
+            segment_kind=str(row["segment_kind"]),
+            severity=str(row["severity"]),
+            reason_code=str(row["reason_code"]),
+            ref_change_id=str(row["ref_change_id"]),
+            calib_version=str(row["calib_version"]),
+            payload=json.loads(row["payload_json"] or "{}"),
+            created_at=str(row["created_at"]),
+        )
+
     def record_quarantine(self, entry: QuarantineRecord) -> QuarantineRecord:
         """Persist a quarantined noisy or stale frame entry."""
         now = entry.created_at or _utc_now_iso()
@@ -688,6 +831,7 @@ class RadarAlertWalStore:
                 "sessions": int(self._conn.execute("SELECT COUNT(*) FROM stream_sessions;").fetchone()[0]),
                 "alerts": int(self._conn.execute("SELECT COUNT(*) FROM dispatched_alerts;").fetchone()[0]),
                 "quarantined": int(self._conn.execute("SELECT COUNT(*) FROM quarantined_frames;").fetchone()[0]),
+                "alert_changes": int(self._conn.execute("SELECT COUNT(*) FROM alert_change_log;").fetchone()[0]),
             }
 
     @staticmethod

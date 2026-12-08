@@ -12,14 +12,17 @@ from convective_wire_nlp.alert_release_policy.contracts import (
     ReleaseDecision,
     SeverityRank,
 )
+from convective_wire_nlp.alert_release_policy.ledger import AlertChangeJournal
 from convective_wire_nlp.grid_coord_guard.contracts import RestoredGridCell
 from convective_wire_nlp.grid_coord_guard.service import GridCoordGuard
 from convective_wire_nlp.noisy_wire_quarantine.contracts import QuarantineReason
 from convective_wire_nlp.noisy_wire_quarantine.service import NoisyWireQuarantine
 from convective_wire_nlp.radar_alert_wal.contracts import (
+    AlertChangeRecord,
     AlertCommitStatus,
     AlertRecord,
     CalibrationProfile,
+    RetractionReason,
 )
 from convective_wire_nlp.radar_alert_wal.service import RadarAlertWalStore
 from convective_wire_nlp.weather_bulletin_fsm.contracts import (
@@ -63,10 +66,105 @@ class AlertReleasePolicy:
         wal_store: RadarAlertWalStore,
         coord_guard: GridCoordGuard,
         quarantine: NoisyWireQuarantine,
+        journal: AlertChangeJournal | None = None,
     ) -> None:
         self._wal = wal_store
         self._guard = coord_guard
         self._quarantine = quarantine
+        self._journal = journal or AlertChangeJournal()
+
+    @property
+    def journal(self) -> AlertChangeJournal:
+        """Runtime alert change registry shared with the coordinating pipeline."""
+        return self._journal
+
+    def _retract_for_quarantine(
+        self,
+        *,
+        session_id: str,
+        station_code: str,
+        calib_version: str,
+        bulletin_id: str,
+        reason: str,
+        detail: str,
+    ) -> tuple[AlertChangeRecord, ...]:
+        """Recall every provisional early echo bound to a quarantined bulletin."""
+        if not bulletin_id:
+            return ()
+        return self._journal.retract_bulletin(
+            session_id=session_id,
+            bulletin_id=bulletin_id,
+            reason_code=reason,
+            detail=detail,
+        )
+
+    def build_frame_fault_retraction(
+        self,
+        session_id: str,
+        station_code: str,
+        calib_version: str,
+        event: FsmEvent,
+    ) -> ReleaseDecision | None:
+        """Issue a RETTRACT verdict for early echoes invalidated by an FSM frame fault."""
+        bulletin_id = getattr(event, "bulletin_id", "") or ""
+        if not bulletin_id:
+            snapshot = event.header_snapshot or {}
+            bulletin_id = str(snapshot.get("bulletin_id", "") or "")
+        if not bulletin_id:
+            return None
+        reason = RetractionReason.QUARANTINED_FRAME_FAULT.value
+        records = self._journal.retract_bulletin(
+            session_id=session_id,
+            bulletin_id=bulletin_id,
+            reason_code=reason,
+            detail=f"{event.fault_code}:{event.detail}".strip(":"),
+        )
+        if not records:
+            return None
+        return ReleaseDecision(
+            action=ReleaseAction.RETRACT_EARLY_EMISSION,
+            bulletin_id=bulletin_id,
+            station_code=station_code,
+            calib_version=calib_version,
+            effective_severity=tuple(
+                r.severity for r in records if r.severity
+            )[-1] if any(r.severity for r in records) else "",
+            detail=(
+                f"Retracted {len(records)} early emission(s) after frame fault "
+                f"{event.fault_code}"
+            ),
+            changes=records,
+        )
+
+    def build_session_isolation_retractions(
+        self,
+        session_id: str,
+        station_code: str,
+        calib_version: str,
+        reason: str = RetractionReason.QUARANTINED_STALE_CALIBRATION.value,
+        detail: str = "Session calibration invalidated; partial frame isolated",
+    ) -> tuple[ReleaseDecision, ...]:
+        """Retract all provisional echoes of a session whose residual frame is isolated."""
+        records = self._journal.retract_session(
+            session_id=session_id, reason_code=reason, detail=detail
+        )
+        decisions: list[ReleaseDecision] = []
+        by_bulletin: dict[str, list[AlertChangeRecord]] = {}
+        for record in records:
+            by_bulletin.setdefault(record.bulletin_id, []).append(record)
+        for bulletin_id, group in by_bulletin.items():
+            decisions.append(
+                ReleaseDecision(
+                    action=ReleaseAction.RETRACT_EARLY_EMISSION,
+                    bulletin_id=bulletin_id,
+                    station_code=station_code,
+                    calib_version=calib_version,
+                    effective_severity=group[-1].severity,
+                    detail=f"Retracted {len(group)} early emission(s) during session isolation",
+                    changes=tuple(group),
+                )
+            )
+        return tuple(decisions)
 
     def evaluate_early_segment(
         self,
@@ -111,6 +209,15 @@ class AlertReleasePolicy:
                 segment_kind="TRACK",
                 payload=event.track.to_dict(),
             )
+            change = self._journal.emit_early(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin_id,
+                segment_kind="TRACK",
+                severity=declared_level.value,
+                payload=early.payload,
+            )
             return ReleaseDecision(
                 action=ReleaseAction.EARLY_EMIT_TRACKING,
                 bulletin_id=bulletin_id,
@@ -119,6 +226,7 @@ class AlertReleasePolicy:
                 effective_severity=declared_level.value,
                 detail="Routine echo track emitted incrementally before frame close",
                 early_event=early,
+                changes=(change,),
             )
 
         if event.kind == FsmEventKind.CELL_SEGMENT_READY and event.cell is not None:
@@ -152,6 +260,15 @@ class AlertReleasePolicy:
                 segment_kind="CELL",
                 payload=outcome.cell.to_dict(),
             )
+            change = self._journal.emit_early(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin_id,
+                segment_kind="CELL",
+                severity=declared_level.value,
+                payload=early.payload,
+            )
             return ReleaseDecision(
                 action=ReleaseAction.EARLY_EMIT_TRACKING,
                 bulletin_id=bulletin_id,
@@ -160,6 +277,7 @@ class AlertReleasePolicy:
                 effective_severity=declared_level.value,
                 detail="Low-intensity routine echo cell emitted incrementally",
                 early_event=early,
+                changes=(change,),
             )
 
         return ReleaseDecision(
@@ -242,6 +360,7 @@ class AlertReleasePolicy:
                     conflict_notes=tuple(notes),
                     requires_whole_review=True,
                     should_quarantine=True,
+                    quarantine_code="UNSUBSTANTIATED_RED_NO_CELLS",
                     quarantine_detail="Declared RED alert has zero verified convective cells",
                 )
             effective = SeverityRank.ADVISORY_REVIEW
@@ -249,6 +368,34 @@ class AlertReleasePolicy:
                 f"UNSUBSTANTIATED_RED_DOWNGRADED:RED->ADVISORY_REVIEW"
                 f"(max_dbz={max_dbz:.1f}<{profile.severe_dbz:.1f})"
             )
+
+        # Rule 4: An ORANGE alert or any TORNADO report must be backed by at least
+        # one restored, coordinate-valid convective cell; empty claims are isolated.
+        if not canonical_cells:
+            if declared == SeverityRank.ORANGE:
+                notes.append("UNSUBSTANTIATED_ORANGE_NO_CELLS")
+                return ConflictResolutionResult(
+                    effective_severity=SeverityRank.ORANGE,
+                    declared_severity=declared,
+                    deduplicated_cells=(),
+                    conflict_notes=tuple(notes),
+                    requires_whole_review=True,
+                    should_quarantine=True,
+                    quarantine_code="UNSUBSTANTIATED_ORANGE_NO_CELLS",
+                    quarantine_detail="Declared ORANGE alert has zero verified convective cells",
+                )
+            if "TORNADO" in hazards:
+                notes.append("TORNADO_WITHOUT_VALID_CELL")
+                return ConflictResolutionResult(
+                    effective_severity=declared,
+                    declared_severity=declared,
+                    deduplicated_cells=(),
+                    conflict_notes=tuple(notes),
+                    requires_whole_review=True,
+                    should_quarantine=True,
+                    quarantine_code="TORNADO_WITHOUT_VALID_CELL",
+                    quarantine_detail="Tornado report has zero verified convective storm cells",
+                )
 
         requires_whole = (
             effective in HIGH_SEVERITY_LEVELS
@@ -312,6 +459,14 @@ class AlertReleasePolicy:
                 detail=f"Bulletin bound to {bound_calib_version} rejected against active {active_ver}",
                 resync_offset=bulletin.end_char,
             )
+            retracts = self._retract_for_quarantine(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin.bulletin_id,
+                reason=RetractionReason.QUARANTINED_STALE_CALIBRATION.value,
+                detail=qrec.detail,
+            )
             return ReleaseDecision(
                 action=ReleaseAction.QUARANTINED,
                 bulletin_id=bulletin.bulletin_id,
@@ -319,6 +474,7 @@ class AlertReleasePolicy:
                 calib_version=bound_calib_version,
                 quarantine_id=qrec.quarantine_id,
                 detail=qrec.detail,
+                changes=retracts,
             )
 
         grid_check = self._guard.validate_bulletin_cells(bulletin, active, bound_calib_version)
@@ -336,6 +492,14 @@ class AlertReleasePolicy:
                 detail=first_detail,
                 resync_offset=bulletin.end_char,
             )
+            retracts = self._retract_for_quarantine(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin.bulletin_id,
+                reason=RetractionReason.QUARANTINED_INVALID_COORDINATES.value,
+                detail=f"{first_code.value}:{first_detail}",
+            )
             return ReleaseDecision(
                 action=ReleaseAction.QUARANTINED,
                 bulletin_id=bulletin.bulletin_id,
@@ -343,21 +507,31 @@ class AlertReleasePolicy:
                 calib_version=bound_calib_version,
                 quarantine_id=qrec.quarantine_id,
                 detail=first_detail,
+                changes=retracts,
             )
 
         resolved = self.resolve_severity_conflicts(bulletin, grid_check.restored_cells, active)
         if resolved.should_quarantine:
+            fault_code = resolved.quarantine_code or "UNSUBSTANTIATED_ALERT"
             qrec = self._quarantine.isolate_frame(
                 session_id=session_id,
                 station_code=station_code,
                 calib_version=bound_calib_version,
                 reason=QuarantineReason.UNSUBSTANTIATED_ALERT,
-                fault_code="UNSUBSTANTIATED_RED",
+                fault_code=fault_code,
                 byte_offset=byte_offset,
                 char_offset=bulletin.start_char,
                 raw_excerpt=f"{bulletin.bulletin_id}:{bulletin.title}",
                 detail=resolved.quarantine_detail,
                 resync_offset=bulletin.end_char,
+            )
+            retracts = self._retract_for_quarantine(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin.bulletin_id,
+                reason=RetractionReason.QUARANTINED_UNSUBSTANTIATED.value,
+                detail=resolved.quarantine_detail,
             )
             return ReleaseDecision(
                 action=ReleaseAction.QUARANTINED,
@@ -367,6 +541,7 @@ class AlertReleasePolicy:
                 quarantine_id=qrec.quarantine_id,
                 detail=resolved.quarantine_detail,
                 conflict_notes=resolved.conflict_notes,
+                changes=retracts,
             )
 
         tracks_dicts = tuple(t.to_dict() for t in bulletin.tracks)
@@ -407,6 +582,14 @@ class AlertReleasePolicy:
                 detail=outcome.detail,
                 resync_offset=bulletin.end_char,
             )
+            retracts = self._retract_for_quarantine(
+                session_id=session_id,
+                station_code=station_code,
+                calib_version=bound_calib_version,
+                bulletin_id=bulletin.bulletin_id,
+                reason=RetractionReason.QUARANTINED_STALE_CALIBRATION.value,
+                detail=outcome.detail,
+            )
             return ReleaseDecision(
                 action=ReleaseAction.QUARANTINED,
                 bulletin_id=bulletin.bulletin_id,
@@ -414,9 +597,18 @@ class AlertReleasePolicy:
                 calib_version=bound_calib_version,
                 quarantine_id=qrec.quarantine_id,
                 detail=outcome.detail,
+                changes=retracts,
             )
 
         if outcome.status == AlertCommitStatus.DUPLICATE_SUPPRESSED:
+            # The authoritative alert already exists in the ledger; any provisional
+            # early echoes produced by this replay must not stand alone.
+            retracts = self._journal.retract_bulletin(
+                session_id=session_id,
+                bulletin_id=bulletin.bulletin_id,
+                reason_code=RetractionReason.SUPERSEDED_BY_DUPLICATE.value,
+                detail=outcome.detail,
+            )
             return ReleaseDecision(
                 action=ReleaseAction.DUPLICATE_SUPPRESSED,
                 bulletin_id=bulletin.bulletin_id,
@@ -426,9 +618,48 @@ class AlertReleasePolicy:
                 dedup_key=dedup_key,
                 detail=outcome.detail,
                 conflict_notes=resolved.conflict_notes,
+                changes=retracts,
             )
 
         self._quarantine.record_healthy_frame(station_code)
+        effective_severity = resolved.effective_severity.value
+        # The tail verdict is authoritative. When a low-declared bulletin is
+        # upgraded to ORANGE/RED only at the tail, every provisional weak echo
+        # emitted earlier for this same bulletin must be explicitly recalled so
+        # it cannot keep effect independently. Routine low-severity closures are
+        # consolidated by the FINAL_COMMIT change during ledger folding.
+        severe_upgrade = (
+            resolved.requires_whole_review
+            and SEVERITY_ORDER[resolved.effective_severity]
+            >= SEVERITY_ORDER[SeverityRank.ORANGE]
+        )
+        if severe_upgrade:
+            retract_reason = AlertChangeJournal.supersession_reason(effective_severity)
+            retracts = self._journal.retract_bulletin(
+                session_id=session_id,
+                bulletin_id=bulletin.bulletin_id,
+                reason_code=retract_reason,
+                detail=(
+                    f"Tail verdict {effective_severity} supersedes incremental early emission(s)"
+                ),
+            )
+        else:
+            self._journal.consolidate_bulletin(
+                session_id=session_id,
+                bulletin_id=bulletin.bulletin_id,
+            )
+            retracts = ()
+        final_change = self._journal.record_final_commit(
+            session_id=session_id,
+            station_code=station_code,
+            calib_version=bound_calib_version,
+            bulletin_id=bulletin.bulletin_id,
+            severity=effective_severity,
+            dedup_key=dedup_key,
+            release_mode=release_mode,
+            declared_severity=resolved.declared_severity.value,
+            title=bulletin.title,
+        )
         action = (
             ReleaseAction.RELEASED_BUFFERED
             if resolved.requires_whole_review
@@ -439,9 +670,10 @@ class AlertReleasePolicy:
             bulletin_id=bulletin.bulletin_id,
             station_code=station_code,
             calib_version=bound_calib_version,
-            effective_severity=resolved.effective_severity.value,
+            effective_severity=effective_severity,
             dedup_key=dedup_key,
             detail="Committed to radar alert WAL",
             conflict_notes=resolved.conflict_notes,
             alert_payload=record.to_dict(),
+            changes=tuple(retracts) + (final_change,),
         )

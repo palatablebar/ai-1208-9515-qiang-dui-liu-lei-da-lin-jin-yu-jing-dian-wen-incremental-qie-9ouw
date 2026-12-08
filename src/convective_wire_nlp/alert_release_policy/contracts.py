@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from convective_wire_nlp.radar_alert_wal.contracts import AlertChangeRecord
+
 
 class SeverityRank(str, Enum):
     """Meteorological convective warning severity hierarchy."""
@@ -29,6 +31,11 @@ class ReleaseAction(str, Enum):
     RELEASED_TRACKING_FINAL = "RELEASED_TRACKING_FINAL"
     DUPLICATE_SUPPRESSED = "DUPLICATE_SUPPRESSED"
     QUARANTINED = "QUARANTINED"
+    RETRACT_EARLY_EMISSION = "RETRACT_EARLY_EMISSION"
+
+    # Short/recall vocabulary aliases for the same verdict.
+    RETRACT = "RETRACT_EARLY_EMISSION"
+    RECALL_EARLY_EMISSION = "RETRACT_EARLY_EMISSION"
 
 
 @dataclass(frozen=True)
@@ -65,6 +72,7 @@ class ConflictResolutionResult:
     requires_whole_review: bool = False
     should_quarantine: bool = False
     quarantine_detail: str = ""
+    quarantine_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize conflict resolution audit trail."""
@@ -76,6 +84,7 @@ class ConflictResolutionResult:
             "requires_whole_review": self.requires_whole_review,
             "should_quarantine": self.should_quarantine,
             "quarantine_detail": self.quarantine_detail,
+            "quarantine_code": self.quarantine_code,
         }
 
 
@@ -94,6 +103,7 @@ class ReleaseDecision:
     conflict_notes: tuple[str, ...] = field(default_factory=tuple)
     early_event: EarlyEmissionEvent | None = None
     alert_payload: dict[str, Any] | None = None
+    changes: tuple[AlertChangeRecord, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize release decision."""

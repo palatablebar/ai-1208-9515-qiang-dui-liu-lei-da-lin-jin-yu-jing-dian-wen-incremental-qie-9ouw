@@ -20,6 +20,12 @@ HEADER_KEYS = frozenset(
     {"MSG_ID", "STATION", "LEVEL", "HAZARD", "TITLE", "NOTE", "CALIB_VER", "ISSUED_AT"}
 )
 BLOCK_TAGS = frozenset({"CELL", "TRACK"})
+VALUE_TOKEN_KINDS = frozenset(
+    {WireTokenKind.IDENT, WireTokenKind.QUANTITY, WireTokenKind.STRING}
+)
+SEGMENT_EVENT_KINDS = frozenset(
+    {FsmEventKind.CELL_SEGMENT_READY, FsmEventKind.TRACK_SEGMENT_READY}
+)
 
 
 @dataclass
@@ -130,6 +136,9 @@ class WeatherBulletinFsm:
         enter_drain: bool = True,
     ) -> None:
         self._frames_faulted += 1
+        fault_bulletin_id = ""
+        if self._frame is not None:
+            fault_bulletin_id = self._frame.fields.get("MSG_ID", "")
         out.append(
             FsmEvent(
                 kind=FsmEventKind.FRAME_FAULT,
@@ -138,6 +147,7 @@ class WeatherBulletinFsm:
                 fault_code=fault_code,
                 detail=detail,
                 raw_excerpt=excerpt[:220],
+                bulletin_id=fault_bulletin_id,
             )
         )
         self._clear_frame_state()
@@ -297,7 +307,7 @@ class WeatherBulletinFsm:
                 self._frame.excerpt(),
             )
             return
-        if tok.kind in {WireTokenKind.IDENT, WireTokenKind.QUANTITY, WireTokenKind.STRING}:
+        if tok.kind in VALUE_TOKEN_KINDS:
             if not self._block_key and not self._block_expect_eq and not self._block_expect_val:
                 if tok.kind != WireTokenKind.IDENT:
                     self._enter_fault(
@@ -402,11 +412,7 @@ class WeatherBulletinFsm:
             )
             return
 
-        if self._expecting_value and tok.kind in {
-            WireTokenKind.IDENT,
-            WireTokenKind.QUANTITY,
-            WireTokenKind.STRING,
-        }:
+        if self._expecting_value and tok.kind in VALUE_TOKEN_KINDS:
             self._assign_header_value(self._pending_key, tok.value)
             self._expecting_value = False
             if self._pending_key == "HAZARD":

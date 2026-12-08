@@ -16,6 +16,8 @@ DMS_SYMBOLS = frozenset({"°", "′", "″", "'"})
 UNIT_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/%°′″'"
 )
+_INLINE_WHITESPACE = frozenset((" ", "\t"))
+_LINE_ENDINGS = frozenset(("\n", "\r"))
 
 
 class _ScanState(str, Enum):
@@ -137,7 +139,7 @@ class BulletinTokenLexer:
         return True
 
     def _handle_ground(self, ch: str, pos: int, out: list[WireToken]) -> None:
-        if ch in {" ", "\t"}:
+        if ch in _INLINE_WHITESPACE:
             return
         if ch == "\r":
             self._state = _ScanState.PENDING_CR
@@ -308,7 +310,7 @@ class BulletinTokenLexer:
                 self._state = _ScanState.GROUND
                 self._emit(out, WireTokenKind.STRING, val, self._token_start, pos + 1)
                 return
-            if ch in {"\n", "\r"}:
+            if ch in _LINE_ENDINGS:
                 partial = "".join(self._buf)
                 self._buf.clear()
                 self._state = _ScanState.GROUND
@@ -339,9 +341,12 @@ class BulletinTokenLexer:
     def feed(self, text: str) -> list[WireToken]:
         """Incrementally lex a Unicode text chunk and return newly completed tokens."""
         out: list[WireToken] = []
+        step_char = self._step_char
+        offset = self._char_offset
         for ch in text:
-            self._step_char(ch, self._char_offset, out)
-            self._char_offset += 1
+            step_char(ch, offset, out)
+            offset += 1
+        self._char_offset = offset
         return out
 
     def flush(self) -> list[WireToken]:
